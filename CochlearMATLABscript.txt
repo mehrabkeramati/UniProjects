@@ -1,0 +1,367 @@
+clc
+clear all
+close all
+
+[y, fs] = audioread("AzBio_3sent.wav", 'native'); % it gives us back 2 arguments, value and sample frequency, without native data value (16 bit from +-2^15)
+y = double(y);
+
+sound(y/2^15, fs) % it wants the data from -1 to 1 (normalised value)
+
+%downsampling the data
+fs_r = 16000; % Hz
+y = resample(y, fs_r, fs);
+
+%Plot the original signal to see
+timevec = (1:length(y))/fs_r; % time array
+
+subplot(2,2,1)
+plot(timevec, y)
+xlabel('Time [s]')
+ylabel('Amplitude [dB]')
+ylim([-12500 12500])
+title('Original soundwave')
+
+% We now use these coefficients, better suited for cochlear implants
+emph = struct (...
+    'coeffNum', [0.7688 -1.5376 0.7688],... % numerator coefficients
+    'coeffDenom', [1 -1.5299 0.5453]...     % denominator coefficients
+    );
+
+y_emph = filter(emph.coeffNum, emph.coeffDenom, y); % num_coeff, denom_coeff, signal
+% sound(y_emph/2^15, fs_r)
+
+subplot(2,2,3)
+plot(timevec, y_emph)
+xlabel('Time [s]')
+ylabel('Amplitude [dB]')
+ylim([-12500 12500])
+title('Emphasized soundwave')
+
+
+% STFT of the signal: spectrogram(signalIn,window_length,overlap,nFFT,newFs)
+subplot(2,2,2)
+spectrogram(y, 512, 256, 512, fs_r) % 512 window length to have a power of 2 # of points
+title('Original spectrogram')
+subplot(2,2,4)
+spectrogram(y_emph, 512, 256, 512, fs_r)
+title('Emphasized spectrogram')
+
+% Parameters
+window_size = fs_r*2e-3; % Number of samples per window
+overlap = fs_r*1.5e-3; % Number of overlapping samples
+shift = window_size - overlap;
+
+lam_rel = 0.999;
+lam_att = 0.996;
+slow_th = 55;
+g0 = 10;
+comp_rate = 1/3;
+
+% y_emphdB = 20*log10(y_emph./min(y_emph));
+% Use the buffer function to create overlapping windows
+w = hamming(window_size); % weighting function
+w = (w/sum(w))'; % Normalize Hamming window (sum(w)=1)
+y_buff = buffer(y_emph, window_size, overlap);
+
+y_buff_AMP = w*abs(y_buff); % Mean amplitude of each window (column)
+
+% Exponential moving average: initial condition
+slow_control = mean(y_buff_AMP);
+
+for i = 1:length(y_buff_AMP)
+    if y_buff_AMP(i) > slow_control
+        slow_control = slow_control*lam_att + y_buff_AMP(i)*(1 - lam_att);
+    else
+        slow_control = slow_control*lam_rel + y_buff_AMP(i)*(1 - lam_rel);
+    end
+    % Determine the gain based on the control parameter
+    if 20*log10(slow_control) < slow_th
+        gain(i) = g0;
+    else
+        gain(i) = g0 - comp_rate*(20*log10(slow_control) - slow_th);
+    end
+end
+
+% Initialize a new vector to hold the result
+y_AGC = zeros(size(y_emph));
+
+for idx = 1:length(gain)
+    % Extract the current window
+    startIndex = (idx-1) * (window_size - overlap)+1 ;
+    endIndex = startIndex + window_size - 1;
+    if endIndex > length(y_emph)
+        endIndex = length(y_emph);
+    end
+    currentWindow = y_emph(startIndex:endIndex);
+
+    % Apply gain to the current window
+    currentWindowAGC = currentWindow * 10^(gain(idx)/20); % Convert gain from dB to linear
+
+    % Overlap and add to the output signal
+    y_AGC(startIndex:endIndex) = y_AGC(startIndex:endIndex) + currentWindowAGC;
+end
+
+figure
+subplot(2,1,1)
+plot(timevec, y_emph)
+xlabel('Time [s]')
+title('Emphasized soundwave')
+subplot(2,1,2)
+plot(timevec, y_AGC)
+xlabel('Time [s]')
+title('Output signal after AGC')
+
+
+num_band = 8; % 8-channel filter bank
+rho = 5/4; % constant that defines the ratio of successive bandwidths
+fa = 262; % initial frequency of the filter bank
+fb = 5500; % final frequency of the filter bank
+% 
+% % num_band = 4; % 4-channel filter bank
+% % rho = 2.07;
+% % fa = 300;
+% % fb = 5500;
+% 
+% % num_band = 16; % 16-channel filter bank
+% % rho = 9/8;
+% % fa = 156;
+% % fb = 5500;
+% 
+fc = zeros(num_band,1); % central frequency
+B = zeros(num_band,1); % bandwidth
+% 
+B(1) = 265; % 1st band
+fc(1) = floor(fa + 0.5*B(1)); % 1st fc
+
+for i = 2:num_band
+    B(i) = floor(rho*B(i-1));
+    fc(i) = floor(fc(i-1) + 0.5*B(i-1) + 0.5*B(i));
+end
+
+% Pre-allocation (for speed)
+y_filt_bank = zeros(num_band,length(y_emph));
+
+% Application of the bandpass filter bank
+for i = 1:num_band
+    y_filt_bank(i,:) = bandpass(y_AGC, [fc(i) - 0.5*B(i), fc(i) + B(i)/2], fs_r);
+end
+
+for in=1:8
+   subplot(8,1,in)
+   plot(y_filt_bank(in,:))
+end
+
+
+
+data_rect = abs(y_filt_bank); % full-wave rectification of the signal
+w_len = fs_r*16e-3; % 16ms
+win = tukeywin(w_len, 1);
+win = win / sum(win);
+% win = hamming(500)/sum(hamming(500)); % hamming window (hamming-sinc FIR LPF)
+
+envelope = zeros(size(y_filt_bank));
+
+figure
+sgtitle('Envelope')
+for i = 1:num_band
+    envelope(i,:) = conv(data_rect(i,:), win,'same'); % envelope calculation
+
+    % Plot of the filtered data with its envelope
+    subplot(4,2,i)
+    plot(timevec, y_filt_bank(i,:))
+    hold on
+    plot(timevec, envelope(i,:))
+    title(['Channel ' num2str(i)]);    
+    legend('Data','Envelope')
+    xlabel('Time [s]')
+    ylabel('Amplitude [dB]')
+    hold off
+end
+
+
+
+MCL = 500;  % Most Comfortable Level
+THL = 50;   % Threshold Level
+IDR = 60;   % Input Dynamic Range
+Msatdb = 20 * log10((2^15) - 1);  % Saturation level for 16-bit signals
+    % Ensure the input signal is in dB
+    Xfilt = 20 * log10(abs(envelope));
+    % Logarithmic compression function
+    compressedSignal = ((MCL - THL) / IDR) * (Xfilt - Msatdb + 12 + IDR) + THL;
+
+    for j = 1:8
+for i=1:length(compressedSignal(j,:))
+    if compressedSignal(j,i)<0
+    compressedSignal(j,i)=0;
+    end
+end
+    end
+
+
+
+figure
+subplot(2,1,1)
+plot(timevec, y_emph);
+title('Original Signal');
+subplot(2,1,2)
+plot(timevec,compressedSignal);
+title('Compressed Signal');
+
+
+
+figure
+for indx=1:8
+    subplot(8, 1, indx);
+plot(timevec, compressedSignal(indx,:));
+title('Compressed Signal In 8 Banks');
+hold off
+end
+
+
+
+% Parameters
+total_width = 50e-6; % Total width of the signal in seconds
+sampling_rate = 1e6; % Sampling rate in Hz (1 MHz)
+
+% Ensure at least 6 samples within each phase
+min_samples_per_phase = 6;
+pulse_width = max(total_width / 2, min_samples_per_phase / sampling_rate);
+
+% Time vector
+t = 0:1/sampling_rate:total_width;
+
+% Define the first phase (rectangular pulse)
+phase1 = rectpuls(t - total_width/4, pulse_width);
+
+% Define the second phase (inverted rectangular pulse)
+phase2 = -rectpuls(t - 3*total_width/4, pulse_width);
+
+% Combine the two phases to create the biphasic signal
+biphasic_signal = phase1 + phase2;
+
+% Plot the signal
+figure;
+plot(t, biphasic_signal);
+title('Biphasic Signal');
+xlabel('Time (s)');
+ylabel('Amplitude');
+grid on;
+
+
+
+CSR = 1000; % [pulses/second], Channel Stimulation Rate
+pulse_shift = 1/CSR;
+tot_duration = length(timevec)/fs_r; % in seconds
+
+
+
+vect = ones(1,length(timevec));
+vect2_f1 = vect.*compressedSignal(1,:);
+vect3_f1 = zeros(1,length(vect2_f1));
+vect3_f1(1,1:(1/CSR)*fs_r:end) = vect2_f1(1,1:(1/CSR)*fs_r:end);
+
+vect2_f2 = vect.*compressedSignal(2,:);
+vect3_f2 = zeros(1,length(vect2_f2));
+vect3_f2(1,1:((1/CSR)*fs_r) + 50e-6 :end) = vect2_f2(1,1:((1/CSR)*fs_r)+50e-6:end);
+
+
+
+vect2_f3 = vect.*compressedSignal(3,:);
+vect3_f3 = zeros(1,length(vect2_f3));
+vect3_f3(1,1:((1/CSR)*fs_r) + 100e-6 :end) = vect2_f3(1,1:((1/CSR)*fs_r)+100e-6:end);
+
+
+vect2_f4 = vect.*compressedSignal(4,:);
+vect3_f4 = zeros(1,length(vect2_f4));
+vect3_f4(1,1:((1/CSR)*fs_r) + 150e-6 :end) = vect2_f4(1,1:((1/CSR)*fs_r)+150e-6:end);
+
+vect2_f5 = vect.*compressedSignal(5,:);
+vect3_f5 = zeros(1,length(vect2_f5));
+vect3_f5(1,1:((1/CSR)*fs_r) + 200e-6 :end) = vect2_f5(1,1:((1/CSR)*fs_r)+200e-6:end);
+
+vect2_f6 = vect.*compressedSignal(6,:);
+vect3_f6 = zeros(1,length(vect2_f6));
+vect3_f6(1,1:((1/CSR)*fs_r) + 250e-6 :end) = vect2_f6(1,1:((1/CSR)*fs_r)+250e-6:end);
+
+
+vect2_f7 = vect.*compressedSignal(7,:);
+vect3_f7 = zeros(1,length(vect2_f7));
+vect3_f7(1,1:((1/CSR)*fs_r) + 300e-6 :end) = vect2_f7(1,1:((1/CSR)*fs_r)+300e-6:end);
+
+vect2_f8 = vect.*compressedSignal(8,:);
+vect3_f8 = zeros(1,length(vect2_f8));
+vect3_f8(1,1:((1/CSR)*fs_r) + 350e-6 :end) = vect2_f8(1,1:((1/CSR)*fs_r)+350e-6:end);
+
+bi1 = conv(biphasic_signal,vect3_f1);
+bi2 = conv(biphasic_signal,vect3_f2);
+bi3 = conv(biphasic_signal,vect3_f3);
+bi4 = conv(biphasic_signal,vect3_f4);
+bi5 = conv(biphasic_signal,vect3_f5);
+bi6 = conv(biphasic_signal,vect3_f6);
+bi7 = conv(biphasic_signal,vect3_f7);
+bi8 = conv(biphasic_signal,vect3_f8);
+
+
+
+
+plot(timevec,bi1(1,1:123461),'r');
+hold on
+plot(timevec,bi2(1,1:123461),'b');
+hold on
+plot(timevec,bi3(1,1:123461),'k');
+hold on
+plot(timevec,bi4(1,1:123461),'g');
+hold on
+plot(timevec,bi5(1,1:123461),'c');
+hold on
+plot(timevec,bi6(1,1:123461),'m');
+hold on
+plot(timevec,bi7(1,1:123461),'r');
+hold on
+plot(timevec,bi8(1,1:123461),'y');
+
+
+
+
+% Modulation with Vocoder
+% mod_env = zeros(num_band, length(compressedSignal));
+% 
+% figure
+% sgtitle('Modulated envelopes for each sub-band')% for i = 1:num_band
+%     mod_env(i,:) = bi_puls.*compressedSignal(i,:);
+%     subplot(2,4,i)
+%     plot(timevec, mod_env(i,:))
+%     xlabel('Time [s]')
+% end
+% recon = zeros(num_band, length(envelope));
+% 
+% for i = 1:num_band
+%     recon(i,:) = envelope(i,:).*sin(2*pi*fc(i)*timevec);
+% end
+% 
+% y_reconstructed = sum(recon, 1);
+% 
+% figure
+% plot(timevec, y_reconstructed)
+% title('Reconstructed signal')
+% xlabel('Time [s]')
+% box off
+
+
+
+% nFFT = 256; % depends on the number of electrodes
+% fft_freqs = (1:floor(nFFT/2))*fs_r/nFFT; % scale the output to nFFT
+% y_FFT = fft(y_emph(1:nFFT), nFFT)/(nFFT/2);
+% 
+% figure
+% plot(fft_freqs, abs(y_FFT(1:floor(nFFT/2))))
+
+% [minval, minloc] = min(abs([200 400] - fft_freqs')); % which bin is closer to the freq selected
+% enrgy = sqrt(sum(y_FFT(minloc(1):minloc(2),:).*conj(y_FFT(minloc(1):minloc(2),:)),1)); % energy = fft*conjugated and then take square root
+
+% Xr = real(y_FFT);
+% Xi = imag(y_FFT);
+% Xr(1:2:end) = -Xr(1:2:end);
+% Xi(1:2:end) = -Xi(1:2:end);
+% % we take only the bins in the range minloc(1):minloc(2)
+% He = sqrt(sum(Xr(minloc(1):minloc(2),:)).^2 + sum(Xi(minloc(1):minloc(2),:)).^2);
